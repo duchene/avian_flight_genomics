@@ -37,7 +37,7 @@
 # Seven per taxon, chosen on measured collinearity, skew and phylogenetic signal rather
 # than convenience. Maximum pairwise |r| is 0.57.
 #
-#   ln_ds          genome-wide synonymous rate           lambda 0.80
+#   ln_ds          genome-wide synonymous rate per Myr   (see section 1)
 #   ln_w           genome-wide omega                     lambda 0.00
 #   loading_index  ln(mass / wing length^2)              lambda 0.85
 #   ln_len         assembly length                       lambda 0.60
@@ -153,6 +153,12 @@ stopifnot(TRIM %in% c("none", "rz4"))
 # refused outright because brms cannot estimate residual correlation across families.
 FLIGHT <- Sys.getenv("MRPMM_FLIGHT", "loading")
 stopifnot(FLIGHT %in% c("loading", "migration"))
+# DS SCALE. Terminal dS is a branch length, rate times the duration of the branch, and
+# terminal branches here span from 3.9 to 63 Myr. "rate" (default) divides each length by
+# the duration of that terminal branch before the median is taken. "length" reproduces the
+# earlier fits on raw lengths, with the suffix _dslen.
+DS_SCALE <- Sys.getenv("MRPMM_DS", "rate")
+stopifnot(DS_SCALE %in% c("rate", "length"))
 COVAR <- Sys.getenv("MRPMM_COVAR", "busco")
 stopifnot(COVAR %in% c("busco", "gen"))
 FIXED <- if (COVAR == "gen") c("busco", "ln_gen") else "busco"
@@ -161,7 +167,8 @@ SUF <- paste0(if (RESCOR) "_rescor" else "_norescor",
               switch(RATES, both = "", omega = "_noDS", ds = "_noW"),
               switch(FLIGHT, loading = "", migration = "_mig"),
               if (TRIM == "none") "" else paste0("_", TRIM),
-              if (COVAR == "gen") "_gen" else "")
+              if (COVAR == "gen") "_gen" else "",
+              if (DS_SCALE == "length") "_dslen" else "")
 
 dir.create("../output", showWarnings = FALSE)
 dir.create("../figures", showWarnings = FALSE)
@@ -182,7 +189,34 @@ rate_of <- function(m) {
   v <- apply(m[, tr$code, drop = FALSE], 2, median, na.rm = TRUE)
   log(v)
 }
-tr$ln_ds <- rate_of(dsres)
+# Each gene's dS tree is the species tree pruned to the taxa of that gene, so a terminal
+# branch spans the time since the taxon's parent node in that pruned tree, which is half
+# the smallest patristic distance on the dated tree to any other taxon present in the
+# gene. A taxon is present when any of its dN, dS or overall terminal lengths survived the
+# range filters of script 05. Durations use the full dated tree, so that the great auk,
+# though not a response here, still shortens the terminal branch of the razorbill.
+terminal_time <- function(phy, present) {
+  code_of <- setNames(tr$code, tr$tip)
+  C <- cophenetic(phy) / 2
+  dimnames(C) <- list(code_of[rownames(C)], code_of[colnames(C)])
+  C <- C[colnames(present), colnames(present)]
+  diag(C) <- Inf
+  out <- matrix(NA_real_, nrow(present), ncol(present), dimnames = dimnames(present))
+  for (g in seq_len(nrow(present))) {
+    p <- which(present[g, ])
+    if (length(p) > 1) out[g, p] <- apply(C[p, p, drop = FALSE], 1, min)
+  }
+  out
+}
+if (DS_SCALE == "rate") {
+  present <- !is.na(dnres) | !is.na(dsres) | !is.na(olres)
+  tt <- terminal_time(phy, present)
+  cat("terminal durations (Myr): median", round(median(tt, na.rm = TRUE), 1),
+      " range", paste(round(range(tt, na.rm = TRUE), 1), collapse = " to "), "\n")
+  tr$ln_ds <- rate_of(dsres / tt)
+} else {
+  tr$ln_ds <- rate_of(dsres)
+}
 tr$ln_w  <- rate_of(dndsres)
 cat("per-taxon rates from", nrow(dnres), "loci; median loci per taxon:",
     median(colSums(!is.na(dsres[, tr$code]))), "\n")
