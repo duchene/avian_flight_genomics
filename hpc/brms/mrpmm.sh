@@ -14,7 +14,7 @@
 set -uo pipefail
 cd "${SLURM_SUBMIT_DIR:-.}"
 T=/faststorage/project/DeiC-KU-L04/dduchene/tools
-R="apptainer exec --env R_LIBS_USER=$T/Rlib,MRPMM_FLIGHT=$MRPMM_FLIGHT,MRPMM_TRIM=$MRPMM_TRIM,MRPMM_COVAR=${MRPMM_COVAR:-busco},MRPMM_DS=${MRPMM_DS:-rate},MRPMM_ENGINE=${MRPMM_ENGINE:-mcmcglmm} /faststorage/project/DeiC-KU-L04/shared_software/containers/r-ver_4.4.1.sif Rscript"
+R="apptainer exec --env R_LIBS_USER=$T/Rlib,MRPMM_FLIGHT=$MRPMM_FLIGHT,MRPMM_TRIM=$MRPMM_TRIM,MRPMM_COVAR=${MRPMM_COVAR:-busco},MRPMM_DS=${MRPMM_DS:-rate},MRPMM_ENGINE=${MRPMM_ENGINE:-mcmcglmm}${MRPMM_RESCOR:+,MRPMM_RESCOR=$MRPMM_RESCOR} /faststorage/project/DeiC-KU-L04/shared_software/containers/r-ver_4.4.1.sif Rscript"
 cd ../../scripts
 st=$(date +%s)
 $R 23_mrpmm.Rscript

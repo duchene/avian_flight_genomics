@@ -55,9 +55,18 @@
 # al. 2020, script 14) as a second fixed effect on every response, a sensitivity for life
 # history, with the suffix _gen.
 #
-# RESIDUAL CORRELATION IS OFF.
+# RESIDUAL CORRELATION IS ON in MCMCglmm, which estimates it without difficulty (Rhat
+# <= 1.011 in all four specifications, residual correlations included). The rest of this
+# block explains why it was turned off in the brms fits, which are retained.
 #
-# It was retained at first so that the phylogenetic and residual split would be estimated
+# Without the term, residual covariance among traits with low phylogenetic signal (omega,
+# gene count and intron length, 0.13 to 0.20 of their variance) has nowhere to go but the
+# phylogenetic covariance. In the MCMCglmm fits without it, five phylogenetic correlations
+# among those traits were credible, and all five became residual correlations once the
+# term was added (Halliwell et al. 2025 describe this misattribution). The fits without
+# it remain reproducible with MRPMM_RESCOR=FALSE, under the suffix _norescor.
+#
+# In brms it was retained at first so that the phylogenetic and residual split would be estimated
 # rather than assumed. That version does not converge. Fitted with seven responses and
 # set_rescor(TRUE) it gave max Rhat 1.45, minimum ESS ratio 0.007, 25 divergent
 # transitions and low Bayesian Fraction of Missing Information on both chains. The
@@ -106,9 +115,10 @@ SEED   <- 42
 QUICK  <- as.logical(Sys.getenv("MRPMM_QUICK", "FALSE"))
 if (QUICK) { CHAINS <- 2; ITER <- 600; WARMUP <- 300 }
 
-# Residual correlation is OFF by default. See the block below for why. Set MRPMM_RESCOR=TRUE
-# to reproduce the version that fails, which is retained as evidence.
-RESCOR <- as.logical(Sys.getenv("MRPMM_RESCOR", "FALSE"))
+# Residual correlation is ON by default with MCMCglmm and OFF with brms. See the header for
+# why. MRPMM_RESCOR overrides either default.
+RESCOR <- as.logical(Sys.getenv("MRPMM_RESCOR",
+                                if (Sys.getenv("MRPMM_ENGINE", "mcmcglmm") == "brms") "FALSE" else "TRUE"))
 
 # WHICH RATE RESPONSES ARE FITTED.
 #
@@ -164,8 +174,6 @@ DS_SCALE <- Sys.getenv("MRPMM_DS", "rate")
 ENGINE <- Sys.getenv("MRPMM_ENGINE", "mcmcglmm")
 stopifnot(ENGINE %in% c("mcmcglmm", "brms"))
 if (ENGINE == "brms") library(brms) else { library(MCMCglmm); library(coda) }
-if (ENGINE == "mcmcglmm" && RESCOR)
-  stop("residual correlation is fitted only with MRPMM_ENGINE=brms", call. = FALSE)
 stopifnot(DS_SCALE %in% c("rate", "length"))
 COVAR <- Sys.getenv("MRPMM_COVAR", "busco")
 stopifnot(COVAR %in% c("busco", "gen"))
@@ -312,7 +320,7 @@ dd <- dd[, c("tip", "code", "species", "ability", "style", vars, FIXED)]
 # and given its own priors. Detection is by value rather than by name so that adding a
 # further binary response later needs no edit here.
 binary_vars <- vars[vapply(vars, function(v) all(dd[[v]] %in% c(0, 1)), logical(1))]
-if (length(binary_vars) && RESCOR)
+if (length(binary_vars) && RESCOR && ENGINE == "brms")
   stop("set_rescor(TRUE) cannot be combined with a Bernoulli response in brms. ",
        "Run with MRPMM_RESCOR=FALSE.", call. = FALSE)
 
@@ -390,7 +398,8 @@ stopifnot(identical(dd$phylo, rownames(A)))
 # ---- 4m. Fit by MCMCglmm ----
 #
 # The same model as the brms branch: an unstructured phylogenetic covariance across
-# responses (us(trait):phylo), independent residuals (idh(trait):units), and BUSCO as a
+# responses (us(trait):phylo), independent residuals (idh(trait):units), or with
+# MRPMM_RESCOR=TRUE an unstructured residual covariance (us(trait):units), and BUSCO as a
 # fixed effect on every response. A binary flight response is fitted under the threshold
 # model, placed last so that its residual variance can be fixed at 1. Four chains are run
 # in parallel from different seeds, for Rhat.
@@ -409,18 +418,20 @@ if (ENGINE == "mcmcglmm") {
   nfix <- k * (1 + length(FIXED))
   # Responses are standardised. Parameter expansion on the phylogenetic covariance gives
   # scaled F priors on its standard deviations and, with nu = k + 1, uniform marginal
-  # priors on its correlations.
+  # priors on its correlations. The residual covariance has an inverse-Wishart prior with
+  # V = I and nu = k + 1, likewise uniform on its correlations.
   pr <- list(B = list(mu = rep(0, nfix), V = diag(nfix) * 10),
              G = list(G1 = list(V = diag(k), nu = k + 1, alpha.mu = rep(0, k),
                                 alpha.V = diag(k))),
-             R = list(V = diag(k), nu = 0.002))
+             R = if (RESCOR) list(V = diag(k), nu = k + 1) else list(V = diag(k), nu = 0.002))
   if (length(binary_vars)) pr$R$fix <- k - length(binary_vars) + 1
   cat("\nfitting", k, "responses on", nrow(dd), "taxa with MCMCglmm |", NITT, "iterations,",
       "burn-in", BURN, "thin", THIN, if (QUICK) "| QUICK mode" else "", "\n")
   t0 <- Sys.time()
   fits <- parallel::mclapply(seq_len(CHAINS), function(ch) {
     set.seed(SEED + ch)
-    MCMCglmm(fixed, random = ~ us(trait):phylo, rcov = ~ idh(trait):units,
+    MCMCglmm(fixed, random = ~ us(trait):phylo,
+             rcov = if (RESCOR) ~ us(trait):units else ~ idh(trait):units,
              family = ifelse(vars_m %in% binary_vars, "threshold", "gaussian"),
              ginverse = list(phylo = ainv), prior = pr, data = dm,
              nitt = NITT, burnin = BURN, thin = THIN, verbose = FALSE)
@@ -438,6 +449,11 @@ if (ENGINE == "mcmcglmm") {
       if (i >= j) next
       out[[paste0("cor_phylo__", nm[i], "_Intercept__", nm[j], "_Intercept")]] <-
         as.numeric(vc(vars[i], vars[j]) / sqrt(vc(vars[i], vars[i]) * vc(vars[j], vars[j])))
+      if (RESCOR) {
+        rc <- function(a, b) V[, paste0("trait", a, ":trait", b, ".units")]
+        out[[paste0("rescor__", nm[i], "__", nm[j])]] <-
+          as.numeric(rc(vars[i], vars[j]) / sqrt(rc(vars[i], vars[i]) * rc(vars[j], vars[j])))
+      }
     }
     as.data.frame(out)
   }
@@ -454,7 +470,8 @@ if (ENGINE == "mcmcglmm") {
   rh  <- gelman.diag(ml, autoburnin = FALSE, multivariate = FALSE)$psrf[, 1]
   es  <- effectiveSize(ml)
   max_rhat <- max(rh, na.rm = TRUE)
-  conv <- data.frame(n_taxa = nrow(dd), n_responses = k, max_rhat = max_rhat,
+  dic <- sapply(fits, function(f) f$DIC)
+  conv <- data.frame(n_taxa = nrow(dd), n_responses = k, max_rhat = max_rhat, dic = mean(dic),
                      n_rhat_above = sum(rh > 1.05, na.rm = TRUE), min_ess = min(es),
                      divergences = NA, draws = nrow(dr))
   write.csv(conv, paste0("../output/mrpmm_convergence", SUF, ".csv"), row.names = FALSE)

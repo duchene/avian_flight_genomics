@@ -23,30 +23,9 @@
 #      is fitted as a threshold model with a Bernoulli family, and its phylogenetic
 #      correlations describe the latent liability rather than the indicator.
 #
-# NOT RUN: RESIDUAL CORRELATION, AND WHY NOT. Restoring set_rescor(TRUE) was considered
-# once the trim had fixed the skew. It was ruled out on measurement, not on taste. The
-# term failed originally because three responses had almost no non-phylogenetic variance
-# for a residual correlation to be estimated from, and TRIMMING MAKES THAT WORSE:
-#
-#        response        lambda, 83 taxa   lambda, 80 taxa
-#        ln dS                     1.025             1.079
-#        loading index             0.960             1.026
-#        GC                        0.912             1.004
-#
-# Lambda at or above 1 means the non-phylogenetic variance wants to be zero. The outliers
-# were the main source of departure from the tree, so removing them leaves data that look
-# MORE Brownian, not less, and pushes all three further onto the boundary. A trimmed fit
-# with residual correlation would be worse conditioned than the one that already failed.
-#
-# Migration cannot rescue it either, for a plain software reason: brms cannot estimate
-# residual correlation across response families, and migration is Bernoulli. set_rescor
-# is refused in script 23 when any response is binary.
-#
-# The one specification in which the term could be estimated is a reduced model holding
-# only the responses with real residual variance, namely ln omega (lambda 0.00), ln mean
-# intron length (0.00), ln gene count (0.31) and ln genome length (0.60). That would buy
-# six residual correlations at the price of dropping dS, the flight index and GC, which
-# are the responses the study is about. It has not been run.
+# RESIDUAL CORRELATION. The brms fits ran without it, for the reasons kept in the header
+# of script 23. The MCMCglmm fits estimate it, so each fit now contributes 21 phylogenetic
+# and 21 residual correlations, distinguished by the column "level".
 #
 # NOT RUN: A FIT DROPPING ln dS. It was prepared and abandoned. Its purpose was to
 # separate selection from mutation, but the sister-pair models answer that already and
@@ -67,14 +46,14 @@
 # across all three, while pairs involving the flight response exist in only one column.
 #
 # Requires: brms
-# In:  ../output/mrpmm_fit_norescor*.Rdata
+# In:  ../output/mrpmm_fit_rescor*.Rdata
 # Out: ../output/mrpmm_variant_comparison.csv, ../output/mrpmm_variant_convergence.csv,
 #      ../figures/FigS6b_mrpmm_variants.pdf
 
 suppressMessages(library(brms))
 
 variants <- data.frame(
-  key   = c("norescor",        "norescor_rz4",    "norescor_mig",      "norescor_mig_rz4"),
+  key   = c("rescor",          "rescor_rz4",      "rescor_mig",        "rescor_mig_rz4"),
   label = c("loading, 83 tax", "loading, 79 tax", "migration, 83 tax", "migration, 79 tax"),
   stringsAsFactors = FALSE)
 variants$file <- paste0("../output/mrpmm_fit_", variants$key, ".Rdata")
@@ -87,6 +66,7 @@ variants$file <- paste0("../output/mrpmm_fit_", variants$key, ".Rdata")
 HARV_C <- "../output/mrpmm_harvest_cors.csv"
 HARV_V <- "../output/mrpmm_harvest_conv.csv"
 old_c <- if (file.exists(HARV_C)) read.csv(HARV_C, stringsAsFactors = FALSE) else NULL
+if (!is.null(old_c) && is.null(old_c$level)) old_c <- cbind(level = "phylogenetic", old_c)
 old_v <- if (file.exists(HARV_V)) read.csv(HARV_V, stringsAsFactors = FALSE) else NULL
 
 variants$source <- ifelse(file.exists(variants$file), "fit",
@@ -109,7 +89,7 @@ stopifnot(nrow(variants) >= 2)
 # The key below recovers an unordered trait pair from a parameter name, and sorts it, so
 # that the same pair carries the same label whatever order brms happened to use.
 pair_key <- function(term) {
-  p <- gsub("^cor_phylo__|_Intercept", "", term)
+  p <- gsub("^cor_phylo__|^rescor__|_Intercept", "", term)
   v <- strsplit(p, "__")[[1]]
   paste(sort(v), collapse = " ~ ")
 }
@@ -128,10 +108,11 @@ for (i in seq_len(nrow(variants))) {
   if (!is.null(e$fits)) {
     conv[[i]] <- cbind(variant = variants$label[i], key = variants$key[i], e$conv,
                        stringsAsFactors = FALSE)
-    cl <- grep("^cor_phylo__", names(e$dr), value = TRUE)
+    cl <- grep("^cor_phylo__|^rescor__", names(e$dr), value = TRUE)
     cors[[i]] <- do.call(rbind, lapply(cl, function(c0) {
       v <- e$dr[[c0]]
-      data.frame(key = variants$key[i], variant = variants$label[i],
+      data.frame(level = if (grepl("^rescor", c0)) "residual" else "phylogenetic",
+                 key = variants$key[i], variant = variants$label[i],
                  pair = pair_key(c0), mean = mean(v),
                  lwr = unname(quantile(v, .025)), upr = unname(quantile(v, .975)),
                  stringsAsFactors = FALSE)
@@ -160,14 +141,14 @@ for (i in seq_len(nrow(variants))) {
   cl <- grep("^cor_phylo__", names(dr), value = TRUE)
   cors[[i]] <- do.call(rbind, lapply(cl, function(c0) {
     v <- dr[[c0]]
-    data.frame(key = variants$key[i], variant = variants$label[i],
+    data.frame(level = "phylogenetic", key = variants$key[i], variant = variants$label[i],
                pair = pair_key(c0), mean = mean(v),
                lwr = unname(quantile(v, .025)), upr = unname(quantile(v, .975)),
                stringsAsFactors = FALSE)
   }))
   rm(fit, dr, e); invisible(gc())
 }
-conv <- do.call(rbind, conv)
+conv <- do.call(rbind, lapply(conv, function(x) { x$dic <- NULL; x }))
 cors <- do.call(rbind, cors)
 cors$credible <- cors$lwr > 0 | cors$upr < 0
 
@@ -178,6 +159,7 @@ write.csv(rbind(keep_c, cors[, setdiff(names(cors), "credible")]), HARV_C, row.n
 write.csv(rbind(keep_v, conv), HARV_V, row.names = FALSE)
 
 cat("\n=== Convergence across specifications ===\n\n")
+cors$pair <- paste0(cors$level, ": ", cors$pair)
 print(format(conv[, c("variant", "n_taxa", "n_responses", "max_rhat",
                       "n_rhat_above", "min_ess", "divergences")], digits = 3),
       row.names = FALSE)
@@ -206,7 +188,7 @@ write.csv(wide, "../output/mrpmm_variant_comparison.csv", row.names = FALSE)
 
 fmt <- function(m, cr) ifelse(is.na(m), "    .  ",
                               sprintf("%+.2f%s", m, ifelse(cr, "*", " ")))
-cat("\n=== Phylogenetic correlations, * marks a 95% interval excluding zero ===\n\n")
+cat("\n=== Phylogenetic and residual correlations, * marks a 95% interval excluding zero ===\n\n")
 hdr <- sprintf("%-34s %s", "trait pair",
                paste(sprintf("%-16s", variants$label), collapse = ""))
 cat(hdr, "\n", strrep("-", nchar(hdr)), "\n", sep = "")
@@ -231,7 +213,7 @@ for (v in c("credible in every fit where present", "specification dependent",
 # A forest plot per trait pair, the four specifications offset within each row. Okabe-Ito
 # colours, which are distinguishable under the common forms of colour blindness.
 
-sel <- wide$pair[wide$n_credible > 0]
+sel <- wide$pair[wide$n_credible > 0 & grepl("^phylogenetic", wide$pair)]
 sel <- sel[seq_len(min(length(sel), 12))]
 if (!length(sel)) sel <- head(wide$pair, 8)
 pl <- cors[cors$pair %in% sel, ]
