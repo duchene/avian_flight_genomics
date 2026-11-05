@@ -75,7 +75,7 @@ suppressMessages(library(brms))
 
 variants <- data.frame(
   key   = c("norescor",        "norescor_rz4",    "norescor_mig",      "norescor_mig_rz4"),
-  label = c("loading, 83 tax", "loading, 80 tax", "migration, 83 tax", "migration, 80 tax"),
+  label = c("loading, 83 tax", "loading, 79 tax", "migration, 83 tax", "migration, 79 tax"),
   stringsAsFactors = FALSE)
 variants$file <- paste0("../output/mrpmm_fit_", variants$key, ".Rdata")
 
@@ -123,6 +123,22 @@ for (i in seq_len(nrow(variants))) {
   }
   e <- new.env()
   load(variants$file[i], envir = e)
+
+  # MCMCglmm fits from script 23 carry their correlation draws (dr) and convergence (conv).
+  if (!is.null(e$fits)) {
+    conv[[i]] <- cbind(variant = variants$label[i], key = variants$key[i], e$conv,
+                       stringsAsFactors = FALSE)
+    cl <- grep("^cor_phylo__", names(e$dr), value = TRUE)
+    cors[[i]] <- do.call(rbind, lapply(cl, function(c0) {
+      v <- e$dr[[c0]]
+      data.frame(key = variants$key[i], variant = variants$label[i],
+                 pair = pair_key(c0), mean = mean(v),
+                 lwr = unname(quantile(v, .025)), upr = unname(quantile(v, .975)),
+                 stringsAsFactors = FALSE)
+    }))
+    rm(e); invisible(gc())
+    next
+  }
   fit <- e$fit
 
   su <- as.data.frame(rstan::summary(fit$fit)$summary)

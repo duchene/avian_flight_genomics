@@ -39,20 +39,28 @@
 # SENS=gc adds the contrast in ln genome GC content as a fourth response, as in script 16.
 # Outputs then carry the suffix _gen or _gc.
 #
-# Requires: brms, posterior, loo (rstan backend)
+# ENGINE. "mcmcglmm" (default) fits the constant-variance model by MCMCglmm, with the priors
+# of script 16 (functions/mcmcglmm_mv.R). MCMCglmm has no residual SD that varies
+# continuously with age, so the sigma ~ age fits, their summary and the leave-one-out
+# comparison are produced only with ENGINE=brms, which reproduces the earlier Stan fits
+# with the suffix _brms.
+#
+# Requires: MCMCglmm, posterior (brms and loo with ENGINE=brms)
 # In:  ../output/rate_contrasts.csv (script 16)
 # Out: ../output/age_interaction_posteriors.csv, ../output/age_interaction_sigma.csv,
 #      ../output/age_interaction_diagnostics.csv, ../output/age_interaction_loo.csv,
 #      ../output/age_interaction_lines.csv, ../output/age_interaction_fits.rds (primary fits)
 
+ENGINE <- Sys.getenv("ENGINE", "mcmcglmm")
+stopifnot(ENGINE %in% c("mcmcglmm", "brms"))
 suppressPackageStartupMessages({
-  library(brms)
   library(posterior)
-  library(loo)
+  if (ENGINE == "brms") { library(brms); library(loo) }
 })
+source("../functions/mcmcglmm_mv.R")
 
 SENS <- Sys.getenv("SENS", "")
-SUF  <- if (nzchar(SENS)) paste0("_", SENS) else ""
+SUF  <- paste0(if (nzchar(SENS)) paste0("_", SENS) else "", if (ENGINE == "brms") "_brms" else "")
 dat <- read.csv("../output/rate_contrasts.csv", stringsAsFactors = FALSE)
 if (nzchar(SENS)) {   # the two sensitivity variables come from the trait table of script 14
   tc <- read.csv("../output/traits_contrasts.csv", stringsAsFactors = FALSE)
@@ -116,6 +124,7 @@ terms_for <- function(d, mass) {
 }
 
 fit_mv <- function(d, tm, het) {
+  if (ENGINE == "mcmcglmm") return(fit_mv_glmm(d, names(RESP), tm, chains = CHAINS, seed = SEED))
   rhs <- paste(tm, collapse = " + ")
   form <- Reduce(`+`, lapply(names(RESP), function(r) {
     if (het) bf(as.formula(paste(r, "~", rhs)), as.formula("sigma ~ age"))
@@ -136,6 +145,7 @@ fit_mv <- function(d, tm, het) {
 }
 
 diagnose <- function(fit) {
+  if (inherits(fit, "mvglmm")) return(fit$diag)
   s <- summarise_draws(as_draws_df(fit), "rhat", "ess_bulk", "ess_tail")
   s <- s[!grepl("^lp__|^lprior", s$variable), ]
   np <- nuts_params(fit)
@@ -146,7 +156,7 @@ diagnose <- function(fit) {
 }
 
 summarise_fit <- function(fit, tm, set, mass, het) {
-  dr <- as_draws_df(fit)
+  dr <- draws_of(fit)
   do.call(rbind, lapply(names(RESP), function(r) do.call(rbind, lapply(tm, function(v) {
     b <- dr[[paste0("b_", r, "_", v)]] * y_sd[[r]] / DIV[[v]]
     q <- quantile(b, c(0.5, 0.025, 0.975))
@@ -173,7 +183,7 @@ post <- list(); sig <- list(); diag <- list(); loos <- list(); fits <- list()
 for (s in names(sets)) for (mass in c(FALSE, TRUE)) {
   d  <- scaled(sets[[s]])
   tm <- terms_for(d, mass)
-  for (het in c(TRUE, FALSE)) {
+  for (het in if (ENGINE == "brms") c(TRUE, FALSE) else FALSE) {
     lab <- paste0(s, if (mass) "_mass" else "", if (het) "_het" else "_hom")
     cat("==== fitting", lab, "(n =", nrow(d), ")\n")
     fit <- fit_mv(d, tm, het)
@@ -183,19 +193,18 @@ for (s in names(sets)) for (mass in c(FALSE, TRUE)) {
                               n = nrow(d), dg)
     post[[lab]] <- summarise_fit(fit, tm, s, mass, het)
     if (het) sig[[lab]] <- summarise_sigma(fit, s, mass)
-    lo <- loo(fit, moment_match = FALSE)
-    loos[[lab]] <- lo
+    if (ENGINE == "brms") loos[[lab]] <- loo(fit, moment_match = FALSE)
     # Only the primary fits are kept, since 16 fits saved with all parameters exceed the
     # memory of a modest job. The others are summarised above and released.
     if (lab %in% c("all_het", "all_hom", "drop_overlap_hom")) fits[[lab]] <- fit
     rm(fit); invisible(gc())
-    if (dg$max_rhat > 1.01 || dg$divergent > 0)
+    if (dg$max_rhat > 1.01 || isTRUE(dg$divergent > 0))
       cat("  WARNING: max Rhat", round(dg$max_rhat, 3), "divergent", dg$divergent, "\n")
   }
 }
 
 post <- do.call(rbind, post); sig <- do.call(rbind, sig); diag <- do.call(rbind, diag)
-cmp <- do.call(rbind, lapply(names(sets), function(s) do.call(rbind, lapply(c("", "_mass"),
+cmp <- if (ENGINE == "brms") do.call(rbind, lapply(names(sets), function(s) do.call(rbind, lapply(c("", "_mass"),
   function(m) {
     a <- loos[[paste0(s, m, "_het")]]; b <- loos[[paste0(s, m, "_hom")]]
     k <- loo_compare(list(het = a, hom = b))
@@ -203,11 +212,11 @@ cmp <- do.call(rbind, lapply(names(sets), function(s) do.call(rbind, lapply(c(""
                elpd_diff = k[2, "elpd_diff"], se_diff = k[2, "se_diff"],
                max_pareto_k = max(c(a$diagnostics$pareto_k, b$diagnostics$pareto_k)),
                row.names = NULL)
-  }))))
+  })))) else NULL
 write.csv(post, paste0("../output/age_interaction_posteriors", SUF, ".csv"), row.names = FALSE)
-write.csv(sig,  paste0("../output/age_interaction_sigma", SUF, ".csv"), row.names = FALSE)
+if (!is.null(sig)) write.csv(sig, paste0("../output/age_interaction_sigma", SUF, ".csv"), row.names = FALSE)
 write.csv(diag, paste0("../output/age_interaction_diagnostics", SUF, ".csv"), row.names = FALSE)
-write.csv(cmp,  paste0("../output/age_interaction_loo", SUF, ".csv"), row.names = FALSE)
+if (!is.null(cmp)) write.csv(cmp, paste0("../output/age_interaction_loo", SUF, ".csv"), row.names = FALSE)
 saveRDS(fits, paste0("../output/age_interaction_fits", SUF, ".rds"))
 
 
@@ -221,7 +230,7 @@ saveRDS(fits, paste0("../output/age_interaction_fits", SUF, ".rds"))
 ages <- seq(min(dat$age), max(dat$age), length.out = 60)
 lines <- do.call(rbind, lapply(c(all = "all_hom", drop_overlap = "drop_overlap_hom"),
   function(lab) {
-    dr <- as_draws_df(fits[[lab]])
+    dr <- draws_of(fits[[lab]])
     set <- sub("_hom$", "", lab)
     lm0 <- mean(scaled(sets[[set]])$d_loading)
     do.call(rbind, lapply(names(RESP), function(r) {
@@ -243,8 +252,10 @@ write.csv(lines, paste0("../output/age_interaction_lines", SUF, ".csv"), row.nam
 # ---- 4. Report ----
 
 cat("\nConvergence:\n"); print(format(diag, digits = 3), row.names = FALSE)
-cat("\nVariance structure, LOO (positive elpd_diff favours the 'better' model):\n")
-print(format(cmp, digits = 3), row.names = FALSE)
+if (!is.null(cmp)) {
+  cat("\nVariance structure, LOO (positive elpd_diff favours the 'better' model):\n")
+  print(format(cmp, digits = 3), row.names = FALSE)
+}
 show <- function(tm, title) {
   cat("\n", title, " (posterior median, 95% CrI, ln-ratio per unit):\n", sep = "")
   x <- post[post$term == tm, c("set", "mass", "variance", "response", "estimate", "lower",
@@ -255,5 +266,7 @@ show("age_x_mig", "Age x migration, per Myr")
 show("age_x_loss", "Age x flight loss, per Myr")
 show("age_x_load", "Age x loading index, per Myr per unit of loading")
 show("migration_pair", "Migration at the mean pair age")
-cat("\nResidual SD, multiplicative change per 10 Myr of pair age:\n")
-print(format(sig, digits = 3), row.names = FALSE)
+if (!is.null(sig)) {
+  cat("\nResidual SD, multiplicative change per 10 Myr of pair age:\n")
+  print(format(sig, digits = 3), row.names = FALSE)
+}

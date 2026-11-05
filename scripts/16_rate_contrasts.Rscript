@@ -51,9 +51,16 @@
 # SCALING AND PRIORS. Responses are standardized. Continuous predictors are divided by
 # twice their SD, so their coefficients are comparable with the binary terms (Gelman
 # 2008). Scaling constants come from the 42 pairs and are shared by every data set.
-# Priors: normal(0, 1) on coefficients, student_t(3, 0, 1) on intercepts, exponential(1)
-# on residual SDs, LKJ(2) on the residual correlation. Estimates are reported back on the
-# ln-ratio scale, both per unit of each predictor and per 2 SD.
+# Estimates are reported back on the ln-ratio scale, both per unit of each predictor and
+# per 2 SD.
+#
+# ENGINE. "mcmcglmm" (default) fits by MCMCglmm, as every Bayesian model in the study, with
+# vague normal priors on intercepts and coefficients and an inverse-Wishart (V = I,
+# nu = k + 1) on the residual covariance (functions/mcmcglmm_mv.R). "brms" reproduces the
+# earlier Stan fits, with the suffix _brms. Their normal(0, 1) and student_t(3, 0, 1)
+# priors were written without resp = and so never applied, leaving flat priors on
+# coefficients and brms defaults on intercepts, with exponential(1) on residual SDs and
+# LKJ(2) on the residual correlation.
 #
 # DIRECTION. moldiff in dnds_sisdifs_vol.Rdata is sp1/sp2, but sp1 is NOT always the
 # lesser-flight sister: in 7 of the 42 pairs the AviList reordering of Table S1 put the
@@ -66,7 +73,7 @@
 # response, treated as another rate variable. Outputs then carry the suffix _gen or _gc,
 # and the figure is drawn only for the primary analysis.
 #
-# Requires: brms, posterior (rstan backend)
+# Requires: MCMCglmm, posterior (brms with ENGINE=brms)
 # In:  ../output/traits_contrasts.csv, ../output/traits_per_taxon.csv,
 #      ../data/dnds_sisdifs_vol.Rdata
 # Out: ../output/rate_contrasts.csv, ../output/rate_contrast_posteriors.csv,
@@ -74,10 +81,13 @@
 #      ../output/rate_contrast_loading_line.csv, ../output/rate_contrast_fits.rds,
 #      ../figures/Fig2_rate_contrasts.pdf
 
+ENGINE <- Sys.getenv("ENGINE", "mcmcglmm")
+stopifnot(ENGINE %in% c("mcmcglmm", "brms"))
 suppressPackageStartupMessages({
-  library(brms)
   library(posterior)
+  if (ENGINE == "brms") library(brms)
 })
+source("../functions/mcmcglmm_mv.R")
 
 contr <- read.csv("../output/traits_contrasts.csv", stringsAsFactors = FALSE)
 taxa  <- read.csv("../output/traits_per_taxon.csv", stringsAsFactors = FALSE)
@@ -87,7 +97,7 @@ dir.create("../output", showWarnings = FALSE)
 dir.create("../figures", showWarnings = FALSE)
 
 SENS <- Sys.getenv("SENS", "")
-SUF  <- if (nzchar(SENS)) paste0("_", SENS) else ""
+SUF  <- paste0(if (nzchar(SENS)) paste0("_", SENS) else "", if (ENGINE == "brms") "_brms" else "")
 stopifnot(SENS %in% c("", "gen", "gc"))
 
 CHAINS <- 4; ITER <- 4000; WARMUP <- 2000; SEED <- 2026
@@ -140,7 +150,8 @@ dat <- merge(contr, rates, by = "pair_id")
 stopifnot(nrow(dat) == 42)
 dat$med_logratio_gc <- dat$d_lngc   # genome-wide GC, one value per pair
 
-write.csv(dat, paste0("../output/rate_contrasts", SUF, ".csv"), row.names = FALSE)
+write.csv(dat, paste0("../output/rate_contrasts", if (nzchar(SENS)) paste0("_", SENS), ".csv"),
+          row.names = FALSE)
 
 
 # ---- 3. Scaling ----
@@ -179,9 +190,10 @@ stopifnot(sapply(sets, nrow) == c(42, 36, 30, 41))
 
 # In a multivariate model brms takes the residual SD prior per response, so it is added
 # in fit_mv for whichever responses enter.
-PRIORS <- c(prior(normal(0, 1), class = "b"),
-            prior(student_t(3, 0, 1), class = "Intercept"),
-            prior(lkj(2), class = "rescor"))
+if (ENGINE == "brms")
+  PRIORS <- c(prior(normal(0, 1), class = "b"),
+              prior(student_t(3, 0, 1), class = "Intercept"),
+              prior(lkj(2), class = "rescor"))
 
 terms_for <- function(d, mass) {
   tm <- c("d_loading", "migration_pair", "flight_loss_pair", "age")
@@ -191,6 +203,7 @@ terms_for <- function(d, mass) {
 }
 
 fit_mv <- function(d, resp, tm) {
+  if (ENGINE == "mcmcglmm") return(fit_mv_glmm(d, resp, tm, chains = CHAINS, seed = SEED))
   rhs  <- paste(tm, collapse = " + ")
   form <- Reduce(`+`, lapply(resp, function(r) bf(as.formula(paste(r, "~", rhs))))) +
     set_rescor(TRUE)
@@ -202,6 +215,7 @@ fit_mv <- function(d, resp, tm) {
 }
 
 diagnose <- function(fit) {
+  if (inherits(fit, "mvglmm")) return(fit$diag)
   s <- summarise_draws(as_draws_df(fit), "rhat", "ess_bulk", "ess_tail")
   s <- s[!grepl("^lp__|^lprior", s$variable), ]
   np <- nuts_params(fit)
@@ -212,11 +226,11 @@ diagnose <- function(fit) {
 }
 
 passes <- function(dg) dg$max_rhat <= 1.01 && dg$min_ess_bulk >= 400 &&
-  dg$min_ess_tail >= 400 && dg$divergent == 0
+  dg$min_ess_tail >= 400 && (is.na(dg$divergent) || dg$divergent == 0)
 
 # Posterior draws of each coefficient, back on the ln-ratio scale per unit of predictor.
 coef_draws <- function(fit, resp, tm) {
-  dr <- as_draws_df(fit)
+  dr <- draws_of(fit)
   out <- list()
   for (r in resp) for (v in tm) {
     b <- dr[[paste0("b_", r, "_", v)]] * y_sd[r]
@@ -239,7 +253,7 @@ summarise_coef <- function(draws, set, mass, model) {
 }
 
 summarise_rescor <- function(fit, set, mass, model) {
-  dr <- as_draws_df(fit)
+  dr <- draws_of(fit)
   rc <- grep("^rescor__", names(dr), value = TRUE)
   do.call(rbind, lapply(rc, function(k) {
     q <- quantile(dr[[k]], c(0.5, 0.025, 0.975))
@@ -251,8 +265,8 @@ summarise_rescor <- function(fit, set, mass, model) {
 
 # Spearman correlation of |posterior mean residual| with pair age, per response.
 resid_age <- function(fit, d, resp) {
-  res <- residuals(fit)
-  sapply(resp, function(r) cor(abs(res[, "Estimate", r]), d$age, method = "spearman"))
+  res <- if (inherits(fit, "mvglmm")) resid_means(fit, scaled(d)) else residuals(fit)[, "Estimate", ]
+  sapply(resp, function(r) cor(abs(res[, r]), d$age, method = "spearman"))
 }
 
 post <- list(); resc <- list(); diag <- list(); fits <- list()
@@ -329,8 +343,8 @@ line <- do.call(rbind, lapply(c(FALSE, TRUE), function(mass) {
   f <- fits[[lab]]
   tm <- terms_for(scaled(dat), mass)
   do.call(rbind, lapply(names(RESP), function(r) {
-    fr <- if (inherits(f, "brmsfit")) f else if (r == "dn") f$dn_w else f$ds_w
-    dr <- as_draws_df(fr)
+    fr <- if (inherits(f, c("brmsfit", "mvglmm"))) f else if (r == "dn") f$dn_w else f$ds_w
+    dr <- draws_of(fr)
     others <- setdiff(tm, "d_loading")
     base <- dr[[paste0("b_", r, "_Intercept")]]
     for (v in others) base <- base + dr[[paste0("b_", r, "_", v)]] * mean(scaled(dat)[[v]])
@@ -342,7 +356,7 @@ line <- do.call(rbind, lapply(c(FALSE, TRUE), function(mass) {
   }))
 }))
 write.csv(line, paste0("../output/rate_contrast_loading_line", SUF, ".csv"), row.names = FALSE)
-if (nzchar(SENS)) quit(save = "no")
+if (nzchar(SUF)) quit(save = "no")
 
 
 # ---- 6. Figure ----

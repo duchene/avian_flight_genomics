@@ -7,20 +7,25 @@
 # age-by-migration interaction, both per Myr on the ln-ratio scale, with the loading
 # contrast at its mean.
 #
-# Requires: brms, posterior
+# ENGINE=brms reads the earlier Stan fits of script 16c and writes the suffix _brms.
+#
+# Requires: posterior (brms with ENGINE=brms)
 # In:  ../output/age_interaction_fits.rds, ../output/rate_contrasts.csv
 # Out: ../output/age_slopes.csv
 
-suppressPackageStartupMessages({ library(brms); library(posterior) })
+ENGINE <- Sys.getenv("ENGINE", "mcmcglmm")
+SUF <- if (ENGINE == "brms") "_brms" else ""
+suppressPackageStartupMessages({ library(posterior); if (ENGINE == "brms") library(brms) })
+source("../functions/mcmcglmm_mv.R")
 
-fits <- readRDS("../output/age_interaction_fits.rds")
+fits <- readRDS(paste0("../output/age_interaction_fits", SUF, ".rds"))
 dat  <- read.csv("../output/rate_contrasts.csv", stringsAsFactors = FALSE)
 RESP <- c(ds = "med_logratio_ds", dn = "med_logratio_dn", w = "med_logratio_w")
 y_sd <- sapply(RESP, function(v) sd(dat[[v]]))
 x_div <- 2 * sd(dat$age)
 
 out <- do.call(rbind, lapply(c("all_hom", "drop_overlap_hom"), function(lab) {
-  dr <- as_draws_df(fits[[lab]])
+  dr <- draws_of(fits[[lab]])
   do.call(rbind, lapply(names(RESP), function(r) {
     s0 <- dr[[paste0("b_", r, "_age")]] * y_sd[[r]] / x_div
     s1 <- s0 + dr[[paste0("b_", r, "_age_x_mig")]] * y_sd[[r]] / x_div
@@ -31,5 +36,5 @@ out <- do.call(rbind, lapply(c("all_hom", "drop_overlap_hom"), function(lab) {
   data.frame(set = sub("_hom$", "", lab), response = rep(names(RESP), each = 2),
              group = rep(c("no migration gain", "migration gain"), 3), x, row.names = NULL)
 }))
-write.csv(out, "../output/age_slopes.csv", row.names = FALSE)
+write.csv(out, paste0("../output/age_slopes", SUF, ".csv"), row.names = FALSE)
 print(format(out, digits = 3), row.names = FALSE)

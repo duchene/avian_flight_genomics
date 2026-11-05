@@ -84,7 +84,6 @@
 # Out: ../output/mrpmm_fit.Rdata, ../output/mrpmm_correlations.csv,
 #      ../output/mrpmm_diagnostics.csv, ../figures/FigS6_mrpmm.pdf
 
-library(brms)
 library(ape)
 # phytools is optional: it gives Pagel's lambda in the audit below, which reports NA when
 # the package cannot load, as on GenomeDK, where its igraph dependency lacks GLPK.
@@ -158,6 +157,15 @@ stopifnot(FLIGHT %in% c("loading", "migration"))
 # the duration of that terminal branch before the median is taken. "length" reproduces the
 # earlier fits on raw lengths, with the suffix _dslen.
 DS_SCALE <- Sys.getenv("MRPMM_DS", "rate")
+# ENGINE. "mcmcglmm" (default) fits the model by Gibbs sampling in MCMCglmm (Hadfield 2010).
+# "brms" reproduces the earlier Stan fits, with the suffix _brms. Those never mixed: with
+# three responses at lambda near 1, the phylogenetic and residual variances trade off, every
+# transition hit the maximum tree depth, and Rhat reached 1.17 to 1.40 after 12 to 33 h.
+ENGINE <- Sys.getenv("MRPMM_ENGINE", "mcmcglmm")
+stopifnot(ENGINE %in% c("mcmcglmm", "brms"))
+if (ENGINE == "brms") library(brms) else { library(MCMCglmm); library(coda) }
+if (ENGINE == "mcmcglmm" && RESCOR)
+  stop("residual correlation is fitted only with MRPMM_ENGINE=brms", call. = FALSE)
 stopifnot(DS_SCALE %in% c("rate", "length"))
 COVAR <- Sys.getenv("MRPMM_COVAR", "busco")
 stopifnot(COVAR %in% c("busco", "gen"))
@@ -168,7 +176,8 @@ SUF <- paste0(if (RESCOR) "_rescor" else "_norescor",
               switch(FLIGHT, loading = "", migration = "_mig"),
               if (TRIM == "none") "" else paste0("_", TRIM),
               if (COVAR == "gen") "_gen" else "",
-              if (DS_SCALE == "length") "_dslen" else "")
+              if (DS_SCALE == "length") "_dslen" else "",
+              if (ENGINE == "brms") "_brms" else "")
 
 dir.create("../output", showWarnings = FALSE)
 dir.create("../figures", showWarnings = FALSE)
@@ -378,73 +387,151 @@ dd$phylo <- dd$tip
 stopifnot(identical(dd$phylo, rownames(A)))
 
 
-# ---- 4. Fit ----
+# ---- 4m. Fit by MCMCglmm ----
 #
-# The shared |p| term makes the phylogenetic random effects correlated across responses,
-# giving the phylogenetic covariance matrix. set_rescor(TRUE) gives the residual
-# covariance. The split between the two is the whole point of the method.
+# The same model as the brms branch: an unstructured phylogenetic covariance across
+# responses (us(trait):phylo), independent residuals (idh(trait):units), and BUSCO as a
+# fixed effect on every response. A binary flight response is fitted under the threshold
+# model, placed last so that its residual variance can be fixed at 1. Four chains are run
+# in parallel from different seeds, for Rhat.
 
-bf_list <- lapply(vars, function(v) {
-  bf(as.formula(paste0(v, " ~ ", paste(FIXED, collapse = " + "),
-                       " + (1|p|gr(phylo, cov = A))")),
-     family = if (v %in% binary_vars) bernoulli() else gaussian())
-})
-form <- Reduce(`+`, bf_list) + set_rescor(RESCOR)
+if (ENGINE == "mcmcglmm") {
+  NITT <- if (QUICK) 13000 else 1050000
+  BURN <- if (QUICK) 3000 else 50000
+  THIN <- if (QUICK) 10 else 500
+  vars_m <- c(setdiff(vars, binary_vars), binary_vars)
+  k <- length(vars_m)
+  dm <- dd
+  for (v in binary_vars) dm[[v]] <- dm[[v]] + 1
+  ainv <- inverseA(phy, nodes = "ALL", scale = TRUE)$Ainv
+  fixed <- as.formula(paste0("cbind(", paste(vars_m, collapse = ", "), ") ~ trait - 1 + ",
+                             paste0("trait:", FIXED, collapse = " + ")))
+  nfix <- k * (1 + length(FIXED))
+  # Responses are standardised. Parameter expansion on the phylogenetic covariance gives
+  # scaled F priors on its standard deviations and, with nu = k + 1, uniform marginal
+  # priors on its correlations.
+  pr <- list(B = list(mu = rep(0, nfix), V = diag(nfix) * 10),
+             G = list(G1 = list(V = diag(k), nu = k + 1, alpha.mu = rep(0, k),
+                                alpha.V = diag(k))),
+             R = list(V = diag(k), nu = 0.002))
+  if (length(binary_vars)) pr$R$fix <- k - length(binary_vars) + 1
+  cat("\nfitting", k, "responses on", nrow(dd), "taxa with MCMCglmm |", NITT, "iterations,",
+      "burn-in", BURN, "thin", THIN, if (QUICK) "| QUICK mode" else "", "\n")
+  t0 <- Sys.time()
+  fits <- parallel::mclapply(seq_len(CHAINS), function(ch) {
+    set.seed(SEED + ch)
+    MCMCglmm(fixed, random = ~ us(trait):phylo, rcov = ~ idh(trait):units,
+             family = ifelse(vars_m %in% binary_vars, "threshold", "gaussian"),
+             ginverse = list(phylo = ainv), prior = pr, data = dm,
+             nitt = NITT, burnin = BURN, thin = THIN, verbose = FALSE)
+  }, mc.cores = CHAINS)
+  cat("fitted in", format(round(Sys.time() - t0, 1)), "\n")
 
-# In a multivariate model every population-level prior is response-specific, so they are
-# built per response rather than declared once. lkj(2) on both correlation matrices mildly
-# shrinks towards independence, which is the conservative choice here.
-resp_nm <- gsub("[^A-Za-z0-9]", "", vars)
-bin_nm  <- gsub("[^A-Za-z0-9]", "", binary_vars)
-gau_nm  <- setdiff(resp_nm, bin_nm)
-# Empty blocks (no binary response) are dropped before combining: with a NULL first,
-# c() returns a list rather than a brmsprior under brms 2.22.
-pr <- do.call(c, Filter(Negate(is.null), list(
-  # A Bernoulli response lives on the logit scale, where an effect of two is ordinary and
-  # the phylogenetic sd competes with a logistic error of variance pi^2 / 3. Both of its
-  # priors are therefore wider than the standardised Gaussian ones.
-  do.call(c, lapply(bin_nm, function(r) prior_string("normal(0, 2)", class = "b", resp = r))),
-  do.call(c, lapply(bin_nm, function(r) prior_string("student_t(3, 0, 2)", class = "sd", resp = r))),
-  do.call(c, lapply(gau_nm, function(r) prior_string("normal(0, 1)", class = "b", resp = r))),
-  # Responses are standardised, so a phylogenetic sd much above 1 is implausible. The
-  # brms default student_t(3, 0, 2.5) is diffuse enough that the sampler wanders into the
-  # region where phylogenetic and residual variance trade off against each other, which
-  # is where the chains failed to mix (Rhat 1.99 on a short run).
-  do.call(c, lapply(gau_nm, function(r) prior_string("student_t(3, 0, 1)", class = "sd", resp = r))),
-  prior(lkj(2), class = "cor"),
-  if (RESCOR) prior(lkj(2), class = "rescor") else NULL)))
-stopifnot(inherits(pr, "brmsprior"))
+  # Phylogenetic correlations, named as brms names them so that sections 6 and 8 and
+  # script 25 read them unchanged.
+  nm <- gsub("[^A-Za-z0-9]", "", vars)
+  cor_chain <- function(f) {
+    V <- f$VCV
+    vc <- function(a, b) V[, paste0("trait", a, ":trait", b, ".phylo")]
+    out <- list()
+    for (i in seq_along(vars)) for (j in seq_along(vars)) {
+      if (i >= j) next
+      out[[paste0("cor_phylo__", nm[i], "_Intercept__", nm[j], "_Intercept")]] <-
+        as.numeric(vc(vars[i], vars[j]) / sqrt(vc(vars[i], vars[i]) * vc(vars[j], vars[j])))
+    }
+    as.data.frame(out)
+  }
+  cor_ch <- lapply(fits, cor_chain)
+  dr <- do.call(rbind, cor_ch)
 
-cat("\nfitting", length(vars), "responses on", nrow(dd), "taxa |",
-    if (RESCOR) "WITH residual correlation" else "no residual correlation",
-    if (QUICK) "| QUICK mode" else "", "\n")
-fit <- brm(form, data = dd, data2 = list(A = A), prior = pr,
-           chains = CHAINS, iter = ITER, warmup = WARMUP, seed = SEED,
-           control = list(adapt_delta = ADAPT, max_treedepth = 12),
-           cores = min(CHAINS, parallel::detectCores()))
+  # ---- 5m. Convergence ----
+  #
+  # Rhat and effective sample sizes over the variance components and the correlations.
+  mon <- lapply(seq_along(fits), function(ch) mcmc(cbind(as.matrix(fits[[ch]]$VCV),
+                                                          as.matrix(cor_ch[[ch]]))))
+  mon <- lapply(mon, function(m) m[, apply(m, 2, sd) > 0, drop = FALSE])
+  ml  <- mcmc.list(mon)
+  rh  <- gelman.diag(ml, autoburnin = FALSE, multivariate = FALSE)$psrf[, 1]
+  es  <- effectiveSize(ml)
+  max_rhat <- max(rh, na.rm = TRUE)
+  conv <- data.frame(n_taxa = nrow(dd), n_responses = k, max_rhat = max_rhat,
+                     n_rhat_above = sum(rh > 1.05, na.rm = TRUE), min_ess = min(es),
+                     divergences = NA, draws = nrow(dr))
+  write.csv(conv, paste0("../output/mrpmm_convergence", SUF, ".csv"), row.names = FALSE)
+  cat("\nmax Rhat:", round(max_rhat, 4), " min ESS:", round(min(es)), "of", nrow(dr), "draws\n")
+  if (max_rhat > 1.05)
+    warning("CHAINS HAVE NOT MIXED (Rhat > 1.05). Do not interpret the correlations below.",
+            call. = FALSE)
+  save(fits, dr, conv, dd, A, vars, file = paste0("../output/mrpmm_fit", SUF, ".Rdata"))
+} else {
+  # ---- 4. Fit ----
+  #
+  # The shared |p| term makes the phylogenetic random effects correlated across responses,
+  # giving the phylogenetic covariance matrix. set_rescor(TRUE) gives the residual
+  # covariance. The split between the two is the whole point of the method.
 
-save(fit, dd, A, vars, file = paste0("../output/mrpmm_fit", SUF, ".Rdata"))
+  bf_list <- lapply(vars, function(v) {
+    bf(as.formula(paste0(v, " ~ ", paste(FIXED, collapse = " + "),
+                         " + (1|p|gr(phylo, cov = A))")),
+       family = if (v %in% binary_vars) bernoulli() else gaussian())
+  })
+  form <- Reduce(`+`, bf_list) + set_rescor(RESCOR)
+
+  # In a multivariate model every population-level prior is response-specific, so they are
+  # built per response rather than declared once. lkj(2) on both correlation matrices mildly
+  # shrinks towards independence, which is the conservative choice here.
+  resp_nm <- gsub("[^A-Za-z0-9]", "", vars)
+  bin_nm  <- gsub("[^A-Za-z0-9]", "", binary_vars)
+  gau_nm  <- setdiff(resp_nm, bin_nm)
+  # Empty blocks (no binary response) are dropped before combining: with a NULL first,
+  # c() returns a list rather than a brmsprior under brms 2.22.
+  pr <- do.call(c, Filter(Negate(is.null), list(
+    # A Bernoulli response lives on the logit scale, where an effect of two is ordinary and
+    # the phylogenetic sd competes with a logistic error of variance pi^2 / 3. Both of its
+    # priors are therefore wider than the standardised Gaussian ones.
+    do.call(c, lapply(bin_nm, function(r) prior_string("normal(0, 2)", class = "b", resp = r))),
+    do.call(c, lapply(bin_nm, function(r) prior_string("student_t(3, 0, 2)", class = "sd", resp = r))),
+    do.call(c, lapply(gau_nm, function(r) prior_string("normal(0, 1)", class = "b", resp = r))),
+    # Responses are standardised, so a phylogenetic sd much above 1 is implausible. The
+    # brms default student_t(3, 0, 2.5) is diffuse enough that the sampler wanders into the
+    # region where phylogenetic and residual variance trade off against each other, which
+    # is where the chains failed to mix (Rhat 1.99 on a short run).
+    do.call(c, lapply(gau_nm, function(r) prior_string("student_t(3, 0, 1)", class = "sd", resp = r))),
+    prior(lkj(2), class = "cor"),
+    if (RESCOR) prior(lkj(2), class = "rescor") else NULL)))
+  stopifnot(inherits(pr, "brmsprior"))
+
+  cat("\nfitting", length(vars), "responses on", nrow(dd), "taxa |",
+      if (RESCOR) "WITH residual correlation" else "no residual correlation",
+      if (QUICK) "| QUICK mode" else "", "\n")
+  fit <- brm(form, data = dd, data2 = list(A = A), prior = pr,
+             chains = CHAINS, iter = ITER, warmup = WARMUP, seed = SEED,
+             control = list(adapt_delta = ADAPT, max_treedepth = 12),
+             cores = min(CHAINS, parallel::detectCores()))
+
+  save(fit, dd, A, vars, file = paste0("../output/mrpmm_fit", SUF, ".Rdata"))
 
 
-# ---- 5. Convergence ----
+  # ---- 5. Convergence ----
 
-rh <- brms::rhat(fit); es <- brms::neff_ratio(fit)
-max_rhat <- max(rh, na.rm = TRUE)
-cat("\nmax Rhat:", round(max_rhat, 4),
-    " min ESS ratio:", round(min(es, na.rm = TRUE), 3),
-    " divergences:", sum(subset(nuts_params(fit), Parameter == "divergent__")$Value), "\n")
-if (max_rhat > 1.05) {
-  warning("CHAINS HAVE NOT MIXED (Rhat > 1.05). Do not interpret the correlations below. ",
-          "Separating phylogenetic from residual covariance is weakly identified with ",
-          nrow(dd), " taxa. Options, in order: run without QUICK; drop to three responses; ",
-          "fix the phylogenetic signal rather than estimating it per response.",
-          call. = FALSE)
+  rh <- brms::rhat(fit); es <- brms::neff_ratio(fit)
+  max_rhat <- max(rh, na.rm = TRUE)
+  cat("\nmax Rhat:", round(max_rhat, 4),
+      " min ESS ratio:", round(min(es, na.rm = TRUE), 3),
+      " divergences:", sum(subset(nuts_params(fit), Parameter == "divergent__")$Value), "\n")
+  if (max_rhat > 1.05) {
+    warning("CHAINS HAVE NOT MIXED (Rhat > 1.05). Do not interpret the correlations below. ",
+            "Separating phylogenetic from residual covariance is weakly identified with ",
+            nrow(dd), " taxa. Options, in order: run without QUICK; drop to three responses; ",
+            "fix the phylogenetic signal rather than estimating it per response.",
+            call. = FALSE)
+  }
 }
 
 
 # ---- 6. Phylogenetic and residual correlations ----
 
-dr <- as_draws_df(fit)
+if (ENGINE == "brms") dr <- as_draws_df(fit)
 nm <- gsub("[^A-Za-z0-9]", "", vars)
 
 grab <- function(pattern) {
