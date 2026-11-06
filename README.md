@@ -1,7 +1,7 @@
 # avian_flight_genomics
 
-Scripts and data for the analysis in "The impact of transitions in flight habit on genomic evolution in birds",
-prepared for submission to Molecular Biology and Evolution. The manuscript text and figure
+Scripts and data for the analysis in "The impact of transitions in flight habit on genomic evolution in birds".
+The manuscript text and figure
 code are in the companion repository `auk_ms`.
 
 This repository replaces `avi_family_flight_genomics`. It carries forward the alignment,
@@ -29,7 +29,9 @@ and six flight styles. The index uses the AVONET mass while the published loadin
 source's own specimen mass, so part of the scatter in that comparison is a difference in
 mass source rather than in the length² approximation.
 
-Two further axes enter as binary phenotypes: gain of migration, and flight loss. The
+Two further axes enter as binary phenotypes: a difference in migratory status between the
+sisters, and flight loss. The sisters are the closest relatives in the sample, not
+necessarily sister species, so the direction and timing of each transition are unknown. The
 wing-loading index is statistically orthogonal to migration, so both can be fitted without
 collinearity.
 
@@ -49,6 +51,7 @@ the spreadsheet.
 | `01_cut_exons` | Extract exons from B10K c123 data |
 | `02_align_basic_iq` | MACSE alignment and IQ-TREE |
 | `03_clean_fast_tips` | Remove outlier long branches, top 1% |
+| `03b_filter_by_phenotype` | Whether that filter removes branches unevenly between sisters, by flight category, and a worst-case bound on the migration contrast |
 | `04_dnds_runs` | PAML and EraBLE for dN and dS trees |
 | `05_dnds_collect` | Sister-pair rate ratios |
 | `06_blast_loci` | BLAST locus identification |
@@ -68,10 +71,10 @@ the spreadsheet.
 | `13b_generation_length` | run | Generation length per taxon from Bird et al. (2020) Table S4, to `data/generation_length.csv`. Needs the supplement (`BIRD2020_TABLES4`) |
 | `14c_table_s1_generation.py` | run | Writes generation length and its source into Table S2 of `data/Table_S1.xlsx`, after script 14 |
 | `15_fig_validation` | run, 1 s | Figure 1, framed as validation. Panel C shows the index recovers measured wing loading at R² = 0.93 |
-| `16_rate_contrasts` | run, 14 min | Genome-wide dS, dN and omega contrasts in one multi-response Bayesian regression on the index, migration, flight loss and pair age, without and with mass. See below |
-| `16b_mass_vs_loading` | run, 33 min | Mass in place of the index in the script 16 model, and leave-one-out comparison of the loading, mass and combined models. Mass predicts best in every data set |
-| `16c_age_interactions` | run, 29 min | The script 16 model with the interactions of pair age with migration, flight loss and the loading index, constant or age-dependent residual variance. Job script `hpc/brms/16c_age_interactions.sh` |
-| `16d_age_slopes` | run, 1 min | Slope of each rate contrast with pair age within pairs with and without a migration gain, from the 16c fits |
+| `16_rate_contrasts` | run, 1 min | Genome-wide dS, dN and omega contrasts in one multi-response Bayesian regression (MCMCglmm) on the index, migration, flight loss and pair age, without and with mass. See below |
+| `16b_mass_vs_loading` | run, 33 min | Exploratory, not reported in the manuscript, and the only script still fitted with brms. Mass in place of the index in the script 16 model, and leave-one-out comparison of the loading, mass and combined models |
+| `16c_age_interactions` | run, 2 min | The script 16 model with the interactions of pair age with migration, flight loss and the loading index |
+| `16d_age_slopes` | run, 1 min | Slope of each rate contrast with pair age within pairs with and without a difference in migratory status, from the 16c fits |
 | `17_power_sim` | run, 28 s | Detection power of the 42-pair design, computed analytically from the non-central t |
 | `18_hyphaeon_prep` | run, 33 s | Phenotype table and gene manifest. 14,124 of 14,957 genes retained |
 | `19_hyphaeon_run.py` | run, 26 h | The per-gene screen. Python, not R. See below |
@@ -80,7 +83,7 @@ the spreadsheet.
 | `20b_contrast_screen` | run | **Primary per-gene analysis.** Sister-pair rate contrasts against the flight-index contrast. No phylogenetic null, so nothing to misspecify |
 | `21_gsea` | run | GSEA on the continuous signed statistic, no threshold cut |
 | `22_age_latency` | run, 2 s | Pair age and trait interaction, minimal-change baseline, latency simulation |
-| `23_mrpmm` | run, 9.2 h per fit | Multi-response phylogenetic mixed model. Four specifications, see below |
+| `23_mrpmm` | run, 20 to 30 min per fit | Multi-response phylogenetic mixed model (MCMCglmm). Four specifications, see below |
 | `24_fig_genomewide` | run | Figure 3, the genome-wide excess against a permutation null |
 | `25_mrpmm_compare` | run | Compares the four MR-PMM fits and labels each correlation |
 | `26_pelican_prep` | run, 3 min | Inputs for the per-site PELICAN screen |
@@ -125,26 +128,29 @@ residual RERconverge models. 13,625 genes in minutes, from our own PAML rates.
 
 `16_rate_contrasts` summarises each pair by the median across genes of
 ln(rate in the more flight-capable sister / rate in its counterpart), for dS, dN and
-omega, and fits the three jointly in brms with correlated residuals. Sister pairs are
-independent contrasts, so there is no phylogenetic term. Every fit has the same mean
-structure, the loading-index contrast, gain of migration, flight loss and pair age, and
+omega, and fits the three jointly in MCMCglmm with an unstructured residual covariance.
+Sister pairs are independent contrasts, so there is no phylogenetic term. Every fit has the
+same mean structure, the loading-index contrast, migration, flight loss and pair age, and
 each data set is fitted twice, without and with the ln mass contrast. Mass sits inside the
 index, so without it the loading term is the full association of wing loading with rates,
-and with it the loading term is the part of loading that mass does not explain.
+and with it the loading term is the part of loading that mass does not explain. Priors are
+vague normals (variance 1e10) on coefficients and an inverse-Wishart (identity, k + 1) on
+the residual covariance. The helper is `functions/mcmcglmm_mv.R`, shared with 16c and 16d.
 
 Four data sets: all 42 pairs, 36 without the six pairs where migration coincides with
 flight loss or limited flight, 30 "to migratory" against "minimal", and 41 without the
 emperor penguin and diving petrel pair, whose loading contrast has a leverage of 0.63.
-dN is kept although it is close to dS + omega on the log scale. A fallback to two
-bivariate fits was fixed before fitting and was not needed: all eight trivariate fits
-converge.
 
-Migration raises dS and dN in every fit and leaves omega unchanged. Flight loss and pair
-age have no credible effect. The loading index has no credible effect on all 42 pairs, a
-credible negative effect on dS in the three sensitivity sets without mass, and none once
-mass is included.
+Migration raises dS (0.172, 95% CrI 0.028 to 0.321) and dN (0.216, 0.073 to 0.363) on all
+42 pairs and leaves omega unchanged. Flight loss and pair age have no credible effect. The
+loading index is credible only for dS without the emperor penguin pair. Every fit
+converges (Rhat <= 1.002, ESS > 6,500).
 
-`16b_mass_vs_loading` fits the same model with mass in place of the index and compares the
+`ENGINE=brms` reproduces the earlier Stan fits of 16, 16c and 16d under the suffix `_brms`.
+Their priors were written without `resp =` and so were never applied, leaving flat priors
+on coefficients.
+
+`16b_mass_vs_loading` (exploratory, not reported) fits the same model with mass in place of the index and compares the
 three versions by leave-one-out cross-validation on the joint likelihood of the three rates.
 The mass-only model predicts best in all four data sets, ahead of the loading-only model by
 3.6 to 6.2 elpd (1.1 to 1.9 SE), and adding the index to mass worsens prediction by 2.9 to
@@ -152,63 +158,38 @@ The mass-only model predicts best in all four data sets, ahead of the loading-on
 
 ## The multi-response model
 
-`23_mrpmm` fits seven per-taxon responses with a phylogenetic random effect correlated
-across responses. **Residual correlation is off.** It was retained at first, did not
-converge, and is kept under the `_rescor` suffix as evidence.
+`23_mrpmm` fits seven per-taxon responses in MCMCglmm, each with a phylogenetic random
+effect and a residual term, both with unstructured covariance across responses, so that
+covariance among traits is split into phylogenetic and non-phylogenetic parts (Halliwell
+et al. 2025). Without the residual term, residual covariance among the traits with low
+phylogenetic signal (omega, gene count and intron length) is attributed to the phylogenetic
+level. `MRPMM_RESCOR=FALSE` reproduces those fits under the suffix `_norescor`.
 
-Restoring it was reconsidered once outlier trimming had fixed the skew, and ruled out on
-measurement. Trimming raises Pagel's lambda for ln dS from 1.025 to 1.079, for the flight
-index from 0.960 to 1.026 and for GC from 0.912 to 1.004. The outliers were the main
-departure from the tree, so removing them leaves data that look more Brownian and pushes
-all three further onto the boundary where residual variance wants to be zero.
+The responses are ln dS per Myr, ln omega, the flight axis, ln genome length, ln gene
+count, GC content and ln mean intron length, with BUSCO completeness as the only fixed
+effect. dS is time-normalised: each gene's terminal dS is divided by the duration of the
+terminal branch in the dated tree pruned to that gene's taxa (`MRPMM_DS=length` gives the
+raw branch lengths, suffix `_dslen`). Body mass is excluded because it sits inside the
+flight index.
 
 ### The four specifications
 
-| fit | flight response | taxa | reported correlations |
-|---|---|---|---|
-| `_norescor` | loading index | 83 | Rhat 1.047, ESS 79 |
-| `_norescor_rz4` | loading index | 80 | **Rhat 1.011, ESS 543** |
-| `_norescor_mig` | binary migratory | 83 | Rhat 1.012, ESS 335 |
-| `_norescor_mig_rz4` | binary migratory | 80 | Rhat 1.018, ESS 209 |
+| fit | flight response | taxa | Rhat | min ESS |
+|---|---|---|---|---|
+| `_rescor` | loading index | 83 | 1.001 | 7,151 |
+| `_rescor_rz4` | loading index | 79 | 1.001 | 7,438 |
+| `_rescor_mig` | migratory status, threshold model | 83 | 1.011 | 7,394 |
+| `_rescor_mig_rz4` | migratory status, threshold model | 79 | 1.006 | 7,244 |
 
-Every parameter above Rhat 1.05 in every fit is a residual standard deviation or a term
-sitting on ln dS, and none is a reported quantity. Four correlations are credible in all
-four fits and agree to within 0.05: genome length with intron length at +0.68, dS with
-omega at -0.59 (mechanical, since omega carries dS in its denominator), GC with omega at
--0.47 and GC with gene count at +0.37.
+`rz4` drops the four taxa more than four median absolute deviations from the median on any
+response. **Neither flight axis correlates with anything** at either level. dS correlates
+with genome length at the phylogenetic level in all four (-0.69), and the remaining
+consistent correlations among genomic traits are residual. `25_mrpmm_compare` tabulates
+both levels across the four fits.
 
-**Neither flight axis correlates with anything**, under either coding, trimmed or not.
-Migration's phylogenetic standard deviation spans [0.08, 4.71], because its lambda is 0.00
-and a phylogenetic covariance model has nothing to estimate from a trait with no
-phylogenetic signal. Its variance lives at the tips, which is what the sister pairs read.
-
-The first specification used ln dN and ln dS and would not converge (Rhat 1.99, 40
-divergences, an hour without finishing). Two measured causes: ln dN and ln dS correlate at
-**r = 0.970**, and Pagel's lambda was at or above 1 for three of four responses, meaning
-residual variance wanted to be zero. Using **dS and omega** instead drops collinearity to
-0.505 and gives omega lambda 0.00, so the residual term has real variance to estimate.
-
-Responses, with measured phylogenetic signal:
-
-| response | lambda |
-|---|---|
-| ln dS | 1.03 |
-| ln omega | 0.00 |
-| ln(mass / wing length²) | 0.96 |
-| ln genome length | 0.60 |
-| ln gene count | 0.31 |
-| GC content | 0.91 |
-| ln mean intron length | 0.00 |
-
-Maximum pairwise |r| is 0.574. Dropped on evidence: ln dN (r = 0.97 with ln dS) and
-single-exon gene count (r = 0.80 with gene count). BUSCO completeness is the only fixed
-effect, since assembly quality does not evolve on the tree. Body mass is excluded because
-it sits inside the flight index, which is a response.
-
-The script reports skew, kurtosis, lambda and collinearity **before** fitting, and warns
-rather than passing silently when Rhat exceeds 1.05. One response is flagged: the flight
-index has skew 1.67 and kurtosis 7.08, driven by the wing-propelled divers and the ratites.
-That is real biology, but a Gaussian response is an approximation there.
+The earlier brms fits (`MRPMM_ENGINE=brms`, suffix `_brms`) did not converge: with
+responses at lambda near 1 the phylogenetic and residual variances trade off, and Rhat
+reached 1.17 to 1.40 after 12 to 33 h.
 
 *Pinguinus* is excluded from this model only. Its assembly is 19 Mb of reads mapped to the
 razorbill, so its genome length and gene count are mapping artefacts.
@@ -250,10 +231,10 @@ B10K genome.
 
 ## Figure names
 
-Figures carry the manuscript's numbering: `Fig1` to `Fig5` are main figures and `FigS2` to
-`FigS7` supplementary figures. `FigX_` marks working figures that are not in the manuscript.
-Figure 4 and supplementary figure S5 are drawn in the manuscript repository from the outputs
-of scripts 27 and 28.
+The manuscript figures are drawn in `auk_ms/figure_code/` from the outputs of this
+repository. `figures/` here holds the diagnostic versions written by the scripts, under
+the names used when they were written, which do not follow the final manuscript numbering.
+`FigX_` marks working figures that are not in the manuscript.
 
 ## Reproducing this
 
@@ -271,8 +252,8 @@ alone, with the single exception of the codon alignments.
 | 09 to 13, per-gene tests and genome size | committed `.Rdata` only | minutes |
 | 14 to 22, traits, contrasts, screens | committed `.Rdata` only | minutes, except 19 |
 | 19, the HyphAeon screen | codon alignments, hyphaeon | 26 h |
-| 16c, age interactions | output of 16 | 29 min, 16 GB |
-| 23, the MR-PMM | committed `.Rdata` only | 9.2 h per specification |
+| 16, 16c, 16d, the rate-contrast regressions | outputs of 14 | minutes (`hpc/brms/regressions.sh`) |
+| 23, the MR-PMM | committed `.Rdata` only | 20 to 30 min per specification (`hpc/brms/mrpmm.sh`) |
 | 24 to 26, figures and PELICAN inputs | outputs of the above | minutes |
 | 27 and 28, GSEA within pairs and footprints | outputs of 14 and the KEGG sets | 4 min and 10 s |
 
@@ -300,7 +281,8 @@ Script 14 imputes the great auk's generation length (the Bird et al. value is a
 family-level extrapolation) and genome GC with `phytools::phylo.impute`, jointly with ln body
 mass. phytools cannot load in the shared R container on GenomeDK, whose igraph lacks GLPK, so
 13b and 14 run in the pixi environment of `hpc/impute/`, and script 23 no longer requires
-phytools. Job scripts for the brms models are in `hpc/brms/`.
+phytools. Job scripts for the Bayesian models are in `hpc/brms/`, a name kept from when they
+were fitted with brms.
 
 ### Paths outside the repository
 
@@ -324,12 +306,13 @@ Carried over from the first version of this analysis, and needed only for script
 
 ### R packages
 
-`ape`, `phangorn`, `phytools`, `readxl`, `brms`, `jsonlite`, `lavaan`, `MASS`, `ggplot2`,
+`ape`, `phangorn`, `phytools`, `readxl`, `MCMCglmm` 2.36, `posterior`, `coda`, `brms` (16b
+only), `jsonlite`, `lavaan`, `MASS`, `ggplot2`,
 `gridExtra`, `clusterProfiler` 4.18.4, `fgsea` 1.36.2. R 4.5.2.
 
 On GenomeDK the GSEA scripts (21, 27) run in the pixi environment of `hpc/kegg/pixi.toml`
-(R 4.4, `clusterProfiler` and `fgsea` 1.32.2 from Bioconductor), and the brms models (16,
-16b, 23) in the shared `r-ver_4.4.1` container with brms 2.22.
+(R 4.4, `clusterProfiler` and `fgsea` 1.32.2 from Bioconductor), and the Bayesian models
+(16, 16b, 16c, 16d, 23) in the shared `r-ver_4.4.1` container.
 
 Gene sets are built from `data/goterms.csv` directly, 3,025 GO terms of which 389 fall
 within the 10 to 500 size bounds, so no OrgDb is required and the annotation matches the
@@ -337,7 +320,8 @@ previous submission exactly.
 
 ### Helper functions
 
-`functions/` holds `trimCols.R`, `trimCodons.R`, `trimLongTipBrs.R`, `rtt.cov.R`,
+`functions/` holds `mcmcglmm_mv.R` (the multi-response regression of scripts 16, 16c
+and 16d), `trimCols.R`, `trimCodons.R`, `trimLongTipBrs.R`, `rtt.cov.R`,
 `pathnode.R` and `concatenate.R`. The first two were missing from the previous repository
 although `02_align_basic_iq` sources them.
 
@@ -363,7 +347,7 @@ their location.
 ## Deliberately not used
 
 `RERconverge`, superseded by the in-house comparator in `20_hyphaeon_collect`, which adds
-no new null. `MCMCglmm`, since brms serves. `ggtree`. HyphAeon is installed and the full
+no new null. `ggtree`. HyphAeon is installed and the full
 screen is retained, but it is not used for inference, for the reasons in `HYPHAEON.md`.
 
 ## Per-site screen

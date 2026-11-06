@@ -1,4 +1,4 @@
-# 03b_filter_by_phenotype.R
+# 03b_filter_by_phenotype.Rscript
 #
 # Does the long-terminal-branch filter of script 03 remove branches unevenly between
 # sisters? Compares, per taxon, presence in the pre-filter alignments (dduchene/alignments_all)
